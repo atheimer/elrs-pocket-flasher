@@ -23,3 +23,7 @@ pio run -t upload --upload-port /dev/ttyACM0
 - `PLAN.md`: research on the ELRS Wi-Fi update protocol, design and milestones.
 - `ENCLOSURE.md`: enclosure spec for a 3D-printed case.
 - `THIRD_PARTY.md`: third-party code and licenses.
+
+## License
+
+MIT, see `LICENSE`. Parts of `src/board/` are adapted from MIT-licensed code; see `THIRD_PARTY.md`.

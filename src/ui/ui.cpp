@@ -59,6 +59,7 @@ static void show_confirm();
 static void show_binding();
 static void show_flashing();
 static void show_done();
+static void show_choose_product();
 static void show_library();
 static void show_backups();
 static void show_settings();
@@ -653,6 +654,7 @@ static void show_flashing() {
     const bool busy = jobs::busy();
     using S = session::Stage;
     if (p.stage == S::Done && !busy) return show_done();
+    if (p.stage == S::Choose && !busy) return show_choose_product();
     const int cur = step_of(p.stage);
     for (int i = 0; i < 5; i++) {
       const char *icon = i < cur ? LV_SYMBOL_OK : i == cur ? LV_SYMBOL_RIGHT : " ";
@@ -693,6 +695,47 @@ static void show_flashing() {
       }, true);
     }
   };
+}
+
+// ---- 7b. which receiver is this? --------------------------------------------------------------------------
+// Several products share the firmware the receiver's name points to (3.x receivers often just say
+// "915RX"). Those whose pins match the receiver come first; the rest are behind "Show all".
+static session::Choices s_choices;
+static bool s_choices_all;
+
+static void show_choose_product() {
+  s_choices = session::choices();
+  new_screen("Which receiver is this?", nullptr);
+  size_t n_match = 0;
+  for (const auto &c : s_choices.list) n_match += c.pins_match;
+  const bool all = s_choices_all || n_match == 0;
+  label(s_body,
+        n_match ? String(n_match) + " receivers use the same firmware and wiring as this one. Pick yours; the "
+                                    "firmware is the same, only the name it shows changes."
+                : String("The receiver's name fits ") + s_choices.list.size() + " products. Pick yours.",
+        F_SMALL, C_DIM);
+  for (size_t i = 0; i < s_choices.list.size(); i++) {
+    const auto &c = s_choices.list[i];
+    if (!all && !c.pins_match) continue;
+    row(s_body, c.name, all && n_match && !c.pins_match ? String("Wiring differs from this receiver") : String(),
+        [](lv_event_t *e) {
+          const auto &c = s_choices.list[(intptr_t)lv_event_get_user_data(e)];
+          s_choices_all = false;
+          session::set_stage(session::Stage::Prepare, "Starting");
+          if (start("go " + s_choices.version + " " + c.id + (s_choices.lbt ? " lbt" : " fcc"))) show_flashing();
+        }, (void *)(intptr_t)i, C_WARN);
+  }
+  if (n_match && n_match < s_choices.list.size())
+    row(s_body, s_choices_all ? "Show only matching receivers" : String("Show all ") + s_choices.list.size(),
+        String(), [](lv_event_t *) {
+          s_choices_all = !s_choices_all;
+          show_choose_product();
+        }, nullptr);
+  footer_button("Cancel", [](lv_event_t *) {
+    s_choices_all = false;
+    session::set_stage(session::Stage::Idle);
+    show_home();
+  });
 }
 
 // ---- 8. done ---------------------------------------------------------------------------------------------------

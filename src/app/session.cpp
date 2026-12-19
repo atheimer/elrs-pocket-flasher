@@ -8,6 +8,7 @@ static volatile uint32_t s_version = 1;
 static Progress s_progress;
 static Receiver s_receiver;
 static Versions s_versions;
+static Choices s_choices;
 static Result s_result;
 static binding::Selection s_binding;
 
@@ -28,6 +29,7 @@ const char *stage_name(Stage s) {
     case Stage::Verify: return "Verifying";
     case Stage::Done: return "Done";
     case Stage::Failed: return "Failed";
+    case Stage::Choose: return "Which receiver is this?";
   }
   return "?";
 }
@@ -71,6 +73,17 @@ void clear_receiver() {
 Receiver receiver() {
   LOCK;
   return s_receiver;
+}
+
+void set_choices(const Choices &c) {
+  LOCK;
+  s_choices = c;
+  s_version++;
+}
+
+Choices choices() {
+  LOCK;
+  return s_choices;
 }
 
 void set_versions(const Versions &v) {

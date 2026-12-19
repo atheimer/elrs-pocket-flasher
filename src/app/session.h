@@ -24,6 +24,7 @@ enum class Stage {
   Verify,
   Done,        // flow finished OK (detail says what)
   Failed,      // detail holds the error
+  Choose,      // several products fit the receiver: the UI asks which one (choices())
 };
 const char *stage_name(Stage s);
 
@@ -67,6 +68,19 @@ Receiver receiver();
 
 void set_versions(const Versions &v);
 Versions versions();
+
+// Products that fit the receiver when its name alone does not say which one it is (stage Choose).
+struct Choice {
+  String id, name;
+  bool pins_match = false;  // its pin layout matches the receiver's hardware.json
+};
+struct Choices {
+  String version;
+  bool lbt = false;
+  std::vector<Choice> list;  // pin matches first
+};
+void set_choices(const Choices &c);
+Choices choices();
 
 void set_result(const Result &r);
 Result result();

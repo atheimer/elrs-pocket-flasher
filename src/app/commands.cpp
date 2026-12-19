@@ -12,6 +12,7 @@
 #include <esp_ota_ops.h>
 #include <esp_image_format.h>
 #include <Update.h>
+#include <ArduinoJson.h>
 #include "version.h"
 #include "app/log.h"
 #include "board/battery.h"
@@ -42,6 +43,7 @@ static bool s_have_ap;
 static elrs::DeviceInfo s_info;
 static bool s_have_info;
 static elrs::Options s_opts;
+static String s_hw;  // the receiver's hardware.json from the last read ("" if none)
 static bool s_have_opts;
 static elrs::BindInfo s_bind;     // in-use UID from /config (known == false if not readable)
 static volatile bool s_last_ok = true;
@@ -125,7 +127,9 @@ static bool cmd_opts() {
 static bool cmd_hw() {
   if (!ensure_connected()) return false;
   String raw, err;
+  s_hw = "";
   if (!elrs::get_hardware(raw, err)) return fail("hardware", err);
+  s_hw = raw;
   applog::printf("hardware.json: %u bytes", raw.length());
   applog::long_text("hardware.json:", raw, 120);
   return true;
@@ -793,6 +797,69 @@ static bool cmd_versions(const String &args) {
   return publish_versions(current, prereleases, true);
 }
 
+// Does a product's pin layout (layout file plus its overlay) match the receiver's hardware.json?
+// Only the keys the receiver reports are compared, except power_values: 3.x stores those in dBm and
+// 4.x as radio register values, so they differ for the same hardware.
+static bool pins_match(const uint8_t *layout, size_t n, const String &overlay, const String &hw) {
+  JsonDocument L, O, H;
+  if (deserializeJson(L, (const char *)layout, n) || deserializeJson(H, hw)) return false;
+  if (overlay.length() && !deserializeJson(O, overlay))
+    for (JsonPair kv : O.as<JsonObject>()) L[kv.key()] = kv.value();
+  for (JsonPair kv : H.as<JsonObject>()) {
+    if (!strcmp(kv.key().c_str(), "power_values")) continue;
+    String a, b;
+    serializeJson(kv.value(), a);
+    serializeJson(L[kv.key()], b);
+    if (a != b) return false;
+  }
+  return true;
+}
+
+// Several products fit the receiver's name (3.x receivers often report a generic one such as
+// "915RX"). Keep those whose pins match its hardware.json; if one is left it is the answer,
+// otherwise the choice goes to the session for the UI to ask.
+static bool narrow_products(ZipReader &zip, std::vector<catalog::Product> &m, const String &version, bool lbt) {
+  std::vector<bool> match(m.size(), false);
+  int n_match = 0;
+  if (s_hw.length()) {
+    std::vector<std::pair<String, bool>> seen;  // layout+overlay already checked
+    for (size_t i = 0; i < m.size(); i++) {
+      const String dir = m[i].firmware.indexOf("_TX") >= 0 ? "TX/" : "RX/";
+      const String key = dir + m[i].layout_file + "|" + m[i].overlay;
+      auto it = std::find_if(seen.begin(), seen.end(), [&](const std::pair<String, bool> &x) { return x.first == key; });
+      bool ok = false;
+      if (it != seen.end()) {
+        ok = it->second;
+      } else if (m[i].layout_file.length()) {
+        uint8_t *p = nullptr;
+        size_t n = 0;
+        String err;
+        if (zip.extract(("firmware/hardware/" + dir + m[i].layout_file).c_str(), p, n, err)) {
+          ok = pins_match(p, n, m[i].overlay, s_hw);
+          heap_caps_free(p);
+        }
+        seen.push_back({key, ok});
+      }
+      match[i] = ok;
+      n_match += ok;
+    }
+    applog::printf("%u products fit the name, %d match the receiver's pins", (unsigned)m.size(), n_match);
+  }
+  if (n_match == 1) {
+    for (size_t i = 0; i < m.size(); i++)
+      if (match[i]) m = {m[i]};
+    return true;
+  }
+  session::Choices c;
+  c.version = version;
+  c.lbt = lbt;
+  for (int pass = 0; pass < 2; pass++)
+    for (size_t i = 0; i < m.size(); i++)
+      if (match[i] == (pass == 0)) c.list.push_back({m[i].id, m[i].product_name, match[i]});
+  session::set_choices(c);
+  return false;
+}
+
 // prep <version> [product-id] [fcc|lbt]: build the image for the receiver last read, from the
 // library (or the remote zip when the version is not stored). Keeps the receiver's options and UID.
 static bool cmd_prep(const String &args) {
@@ -864,12 +931,17 @@ static bool cmd_prep(const String &args) {
   } else {
     int level = 0;
     auto m = catalog::match(all, s_info, level);
-    if (m.size() != 1) {
-      for (size_t i = 0; i < m.size() && i < 12; i++)
-        applog::printf("  %s: '%s'", m[i].id.c_str(), m[i].product_name.c_str());
-      return fail("prep", m.empty() ? "no matching product in " + version
-                                    : String(m.size()) + " candidates: add the product id");
+    if (m.empty()) return fail("prep", "no matching product in " + version);
+    if (m.size() > 1 && !narrow_products(zip, m, version, lbt)) {
+      auto c = session::choices();
+      for (size_t i = 0; i < c.list.size() && i < 12; i++)
+        applog::printf("  %s: '%s'%s", c.list[i].id.c_str(), c.list[i].name.c_str(), c.list[i].pins_match ? " (pins match)" : "");
+      applog::printf("prep: %u products fit this receiver: choose one (prep %s <product-id>)", (unsigned)c.list.size(),
+                     version.c_str());
+      if (!jobs::in_background()) session::set_stage(session::Stage::Choose, "Several receivers use this firmware");
+      return false;
     }
+    if (m.size() == 1 && level) applog::printf("Product: %s ('%s')", m[0].id.c_str(), m[0].product_name.c_str());
     prod = m[0];
   }
   if (prod.min_version.length() && releases::compare(version, prod.min_version) < 0)
@@ -1070,7 +1142,7 @@ static bool cmd_verify() {
   return fail("verify", "receiver runs " + s_info.version + ", expected " + s_img_version);
 }
 
-// go <version> [fcc|lbt]: the whole flow for the UI: prepare, back up (preference), upload, then
+// go <version> [product-id] [fcc|lbt]: the whole flow for the UI: prepare, back up (preference), upload, then
 // wait and verify (preference). Uses the binding choice in the session.
 static bool cmd_go(const String &args) {
   if (!s_have_info || !s_have_opts) return fail("go", "read a receiver first");
@@ -1205,7 +1277,7 @@ static void help() {
   applog::printf("Commands: read, scan, connect, id, opts, hw, backup, inspect [path], away [s], disc, info, sdtest, nettest [dBm],");
   applog::printf("  wifi [list|add <ssid>|<pass>|del <n>|join], lib [list|index|get|sync|prune [go]|reindex|match|remote],");
   applog::printf("  uid <phrase>, phrase [list|add <label>|<phrase>|del <n>], binding [keep|none|saved <n>|new <phrase>],");
-  applog::printf("  versions [rc] [as <v>], go <version> [fcc|lbt], update [export], sdlog [bytes], power, prep <version> [product-id] [fcc|lbt], flash [force] [nobackup], confirm, abort, verify, stop");
+  applog::printf("  versions [rc] [as <v>], go <version> [product-id] [fcc|lbt], update [export], sdlog [bytes], power, prep <version> [product-id] [fcc|lbt], flash [force] [nobackup], confirm, abort, verify, stop");
 }
 
 void run(const char *line) {
